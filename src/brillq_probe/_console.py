@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import re
@@ -265,10 +266,41 @@ def explain(error: BaseException) -> str:
     return f"the input does not have the expected structure ({type(error).__name__}: {error})"
 
 
+class _Lasting:
+    """Standard output that goes on when its reader is gone, as after ``| head``. What is written from then on goes
+    nowhere, and the command still ends with the exit code of what it found."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream, self._gone = stream, False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def _try(self, write: Callable[[], Any]) -> None:
+        if self._gone:
+            return
+        try:
+            write()
+        except OSError as error:
+            if not isinstance(error, BrokenPipeError) and error.errno != errno.EINVAL:  # EINVAL is what Windows says
+                raise
+            self._gone = True
+            with contextlib.suppress(Exception):  # what is still in the buffer goes nowhere too, also when Python exits
+                os.dup2(os.open(os.devnull, os.O_WRONLY), self._stream.fileno())
+
+    def write(self, text: str) -> int:
+        self._try(lambda: self._stream.write(text))
+        return len(text)
+
+    def flush(self) -> None:
+        self._try(self._stream.flush)
+
+
 def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | None = None,
             intro: Callable[[], int] | None = None, demo: Callable[[str | None], int] | None = None) -> int:
     """Run a command line entry point and answer bad input with a message instead of a traceback."""
     args = list(sys.argv[1:] if argv is None else argv)
+    out = sys.stdout
     debug = prog.split("-")[0].upper() + "_DEBUG"
     stream: Any
     for stream in (sys.stdout, sys.stderr):  # a character the output cannot show becomes "?", never an error
@@ -276,6 +308,7 @@ def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | N
             if "utf" not in (getattr(stream, "encoding", "") or "").lower():
                 stream.reconfigure(errors="replace")
     try:
+        sys.stdout = _Lasting(out)
         if not args and intro is not None:
             return intro()
         if args[:1] == ["demo"] and demo is not None:
@@ -287,10 +320,6 @@ def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | N
     except KeyboardInterrupt:
         print(file=sys.stderr)
         return 130
-    except BrokenPipeError:
-        with contextlib.suppress(Exception):  # the reader closed the pipe (for example `| head`): leave quietly
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 0
     except Exception as error:
         if os.environ.get(debug):
             raise
@@ -299,3 +328,7 @@ def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | N
         if message.startswith("the input does not have the expected structure"):
             print(f"{prog}: set {debug}=1 to see the full error", file=sys.stderr)
         return 2
+    finally:
+        with contextlib.suppress(Exception):  # a reader that is gone is met here and not when Python exits
+            sys.stdout.flush()
+        sys.stdout = out

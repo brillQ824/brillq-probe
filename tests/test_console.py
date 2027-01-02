@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -229,24 +230,72 @@ def test_a_folder_that_windows_refuses_to_open_is_called_a_folder(tmp_path):
     assert said == f"{tmp_path} is a folder, a file is expected"
 
 
-def test_the_entry_point_answers_interruptions_and_closed_pipes(capsys, monkeypatch):
+def test_the_entry_point_answers_interruptions(capsys):
     def interrupted(args):
         raise KeyboardInterrupt
-
-    def closed(args):
-        raise BrokenPipeError
 
     assert console.run_cli(interrupted, "brillq-probe", ["x"]) == 130
     assert console.run_cli(lambda args: len(args), "brillq-probe", ["a", "b"], intro=lambda: 9, demo=lambda report: 8) == 2
     assert "Traceback" not in capsys.readouterr().err
 
-    moved = []
+
+class _Closed(io.StringIO):
+    """A stream whose reader is gone, as Linux and macOS tell it, or as Windows does (``said`` 22)."""
+
+    def __init__(self, said=None):
+        super().__init__()
+        self.said = said
+
+    def write(self, text):
+        raise BrokenPipeError if self.said is None else OSError(self.said, "the stream is closed")
+
+    flush = write
+
+    def fileno(self):
+        return 1
+
+
+@pytest.mark.parametrize("said", [None, 22])
+def test_a_reader_that_is_gone_does_not_change_the_exit_code(said, monkeypatch):
+    def findings(args):
+        print("ERROR one finding")
+        print("ERROR another", flush=True)
+        return 1
+
+    moved, stream = [], _Closed(said)
     with monkeypatch.context() as patched:  # only for this one call: pytest itself moves streams about
         patched.setattr(os, "dup2", lambda old, new: moved.append(new) or os.close(old))
-        patched.setattr(sys.stdout, "fileno", lambda: 1, raising=False)
-        answer = console.run_cli(closed, "brillq-probe", ["x"])
-    assert answer == 0
-    assert moved == [1]  # what is still in the buffer goes nowhere, so Python has nothing to complain about at exit
+        patched.setattr(sys, "stdout", stream)
+        answer = console.run_cli(findings, "brillq-probe", ["x"])
+        assert sys.stdout is stream  # the stream is the caller's again
+    assert answer == 1  # `check | head` with pipefail still fails when something was found
+    assert moved == [1]  # once: what is still in the buffer goes nowhere, so Python has nothing to complain about at exit
+
+
+def test_another_failure_of_the_output_is_not_taken_for_a_closed_pipe(capsys, monkeypatch):
+    def findings(args):
+        print("ERROR one finding")
+        return 1
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "stdout", _Closed(28))  # no space left on the device
+        patched.setattr(_Closed, "flush", lambda self: None)
+        answer = console.run_cli(findings, "brillq-probe", ["x"])
+    assert answer == 2
+    assert "the stream is closed" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a pipe whose reader left is told otherwise there")
+def test_a_real_pipe_whose_reader_left_keeps_the_exit_code():
+    program = ("import sys; from brillq_probe import _console\n"
+               "def main(args):\n    for _ in range(20000):\n        print('ERROR ' + 'x' * 80)\n    return 1\n"
+               "sys.exit(_console.run_cli(main, 'brillq-probe', ['x']))")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    run = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    run.stdout.read(100)
+    run.stdout.close()
+    assert (run.wait(timeout=60), run.stderr.read()) == (1, b"")
+    run.stderr.close()
 
 
 def test_a_stream_that_cannot_be_reconfigured_is_left_alone(monkeypatch):
