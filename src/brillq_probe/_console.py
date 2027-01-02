@@ -32,10 +32,22 @@ _CODES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "
 _SYMBOLS = {"ok": ("✓", "+"), "bad": ("✗", "x"), "warn": ("▲", "!"), "dot": ("•", "*"),
             "arrow": ("→", "->"), "full": ("█", "#"), "empty": ("░", "."), "rule": ("─", "-")}
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
-_STYLE = "|".join(sorted(["0", *_CODES.values()], key=len, reverse=True))
-# What a terminal obeys instead of showing (control characters, and marks that turn the reading direction), and half of a
-# surrogate pair, which stands for a byte that is not UTF-8 or for half of an emoji and cannot be written at all.
-_ORDERS = re.compile(rf"(\x1b\[(?:{_STYLE})(?:;(?:{_STYLE}))*m)|[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+
+
+def _private(plane: int) -> str:
+    return chr(plane + int.from_bytes(os.urandom(4), "big") % 0xFFFE)
+
+
+# A colour of this module begins with two characters that every process draws anew from the private use planes, in place
+# of the two that begin a colour code of a terminal, and becomes such a code only on the way out. Input cannot know the
+# two, so it cannot colour or hide anything, whatever it holds.
+_LEAD = _private(0xF0000) + _private(0x100000)
+_OWN = re.compile(rf"{_LEAD}([0-9;]*)m")
+# What a terminal obeys instead of showing (control characters, separators of lines and paragraphs, and marks that turn
+# the reading direction), and half of a surrogate pair, which stands for a byte that is not UTF-8 or for half of an emoji
+# and cannot be written at all.
+_ORDERS = re.compile(rf"{_LEAD}([0-9;]*)m|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff{_LEAD}]")
+_BREAKS = re.compile("\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 _LEVELS = [
     (re.compile(r"(?<![A-Za-z])(ERROR|FAILED|FAIL|REJECTED|DENY|DENIED|CRITICAL|INVALID)(?![A-Za-z])"), ("red", "bold")),
     (re.compile(r"(?<![A-Za-z])(WARNING|WARN|ASK|RELOCATED|MERGED|UNKNOWN)(?![A-Za-z])"), ("yellow",)),
@@ -87,12 +99,12 @@ def paint(text: object, *styles: str) -> str:
     codes = [_CODES[style] for style in styles if style in _CODES]
     if not codes or not colour_on():
         return str(text)
-    return f"\x1b[{';'.join(codes)}m{text}\x1b[0m"
+    return f"{_LEAD}{';'.join(codes)}m{text}{_LEAD}0m"
 
 
 def width(text: str) -> int:
     """Length of the text as shown, without colour codes."""
-    return len(_ANSI.sub("", text))
+    return len(_ANSI.sub("", _OWN.sub("", text)))
 
 
 def clip(text: str, limit: int = 90) -> str:
@@ -102,9 +114,21 @@ def clip(text: str, limit: int = 90) -> str:
 
 def harmless(text: str) -> str:
     """The text with everything that a terminal would obey written out (an escape character as \\u001b), so that
-    input can never move the cursor, change the window, hide words or stop the output. The colours of this module stay."""
+    input can never move the cursor, change the window, colour or hide words or stop the output. Only what this module
+    painted itself is coloured."""
     colours = colour_on()
-    return _ORDERS.sub(lambda found: found[0] if found[1] and colours else f"\\u{ord(found[0][0]):04x}{found[0][1:]}", text)
+
+    def shown(found: re.Match[str]) -> str:
+        if found[1] is None:
+            return f"\\u{ord(found[0]):04x}"
+        return f"\x1b[{found[1]}m" if colours else ""
+
+    return _ORDERS.sub(shown, text)
+
+
+def one_line(text: object) -> str:
+    """The text on one line, with every line break written out, so that a name from input cannot begin a line of its own."""
+    return _BREAKS.sub(lambda found: {"\n": "\\n", "\r": "\\r", "\r\n": "\\r\\n"}.get(found[0]) or f"\\u{ord(found[0]):04x}", str(text))
 
 
 def say(text: object = "") -> None:
@@ -214,7 +238,7 @@ def welcome(name: str, version: str, tagline: str, commands: Sequence[tuple[str,
 
 
 def _painted(styles: Sequence[str], found: re.Match[str]) -> str:
-    return paint(found.group(0), *styles)
+    return f"\x1b[{';'.join(_CODES[style] for style in styles)}m{found.group(0)}\x1b[0m"  # in a text that is harmless by then
 
 
 def echo(*values: object, sep: str = " ", end: str = "\n", file: TextIO | None = None, flush: bool = False) -> None:
@@ -226,9 +250,21 @@ def echo(*values: object, sep: str = " ", end: str = "\n", file: TextIO | None =
     print(text, end=end, file=file, flush=flush)
 
 
+def _report_file(name: str) -> str:
+    """The name given for a report. One that would cost another file is refused when the command line is read, before
+    any work is done."""
+    from ._stage import writable
+
+    try:
+        writable(name)
+    except (OSError, ValueError) as error:
+        raise argparse.ArgumentTypeError(explain(error)) from None
+    return name
+
+
 def report_option(parser: argparse.ArgumentParser) -> None:
     """Add ``--report FILE`` to a command."""
-    parser.add_argument("--report", metavar="FILE",
+    parser.add_argument("--report", metavar="FILE", type=_report_file,
                         help="save the result as a visual report: .html, or .svg for the picture alone "
                              "(dark when the name ends in dark)")
 
@@ -241,11 +277,13 @@ def save_report(target: str | Path, stage: Stage, html: str) -> None:
 
 
 def explain(error: BaseException) -> str:
-    """One line a person can act on, for the errors that wrong input causes."""
-    name = getattr(error, "filename", None)
+    """One line a person can act on, for the errors that wrong input causes. (What the tool says itself with a ValueError
+    is given as it is, and may list several problems on lines of their own.)"""
+    path = getattr(error, "filename", None)
+    name = None if path is None else one_line(path)
     if isinstance(error, FileNotFoundError):
         return f"no such file or folder: {name}"
-    if isinstance(error, IsADirectoryError) or (isinstance(error, PermissionError) and name and os.path.isdir(name)):
+    if isinstance(error, IsADirectoryError) or (isinstance(error, PermissionError) and path and os.path.isdir(path)):
         return f"{name} is a folder, a file is expected"  # Windows calls it a missing permission
     if isinstance(error, NotADirectoryError):
         return f"{name} is not a folder"
@@ -258,12 +296,16 @@ def explain(error: BaseException) -> str:
     if isinstance(error, ModuleNotFoundError):
         return f"cannot import {error.name!r}; give module:function for code that Python can import from this folder"
     if type(error).__module__ == "sqlite3":
-        return f"this file cannot be used as the tool's database ({error})"
+        return one_line(f"this file cannot be used as the tool's database ({error})")
     if isinstance(error, OSError):
-        return f"{error.strerror or error}" + (f": {name}" if name else "")
+        return one_line(error.strerror or error) + (f": {name}" if name else "")
+    if isinstance(error, RecursionError):
+        return "the input does not have the expected structure (it is nested too deeply to be read)"
+    if isinstance(error, ValueError) and "integer string conversion" in str(error):  # Python reads no longer ones from text
+        return f"the input holds a whole number of more than {getattr(sys, 'get_int_max_str_digits', lambda: 4300)():,} digits, which cannot be read"
     if isinstance(error, ValueError) and str(error):
         return str(error)
-    return f"the input does not have the expected structure ({type(error).__name__}: {error})"
+    return one_line(f"the input does not have the expected structure ({type(error).__name__}: {error})")
 
 
 class _Lasting:
@@ -324,9 +366,9 @@ def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | N
         if os.environ.get(debug):
             raise
         message = explain(error)
-        echo(f"{prog}: {message}", file=sys.stderr)
         if message.startswith("the input does not have the expected structure"):
-            print(f"{prog}: set {debug}=1 to see the full error", file=sys.stderr)
+            message += f"; set {debug}=1 to see the full error"
+        echo(f"{prog}: {message}", file=sys.stderr)
         return 2
     finally:
         with contextlib.suppress(Exception):  # a reader that is gone is met here and not when Python exits

@@ -9,9 +9,11 @@ is the same for the same result: the wobble of the lines comes from a fixed seed
 from __future__ import annotations
 
 import base64
+import errno
 import math
 import random
 import re
+import stat
 from collections.abc import Iterable, Sequence
 from html import escape
 from importlib import resources
@@ -409,10 +411,37 @@ def page(stage: Stage, facts: Sequence[tuple[str, object]], sections: Iterable[s
             "This file is self-contained: it loads nothing and sends nothing.</footer>\n</main></body></html>\n")
 
 
+# How every report begins that this tool has ever written: the page, and the picture alone.
+_REPORT = re.compile(
+    r'<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    r"""<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';font-src data:;img-src data:">"""
+    r'<title>|<svg xmlns="http://www\.w3\.org/2000/svg" viewBox="0 0 [0-9.]+ [0-9.]+" role="img" aria-label="[^"]*" '
+    r'stroke-linecap="round" stroke-linejoin="round"><title>')
+
+
+def writable(target: str | Path) -> Path:
+    """The place for a report: a name that is free, an empty file, or a report that this tool wrote before. Any other
+    file is left as it is, so that a slip of the hand cannot cost a recording, a log or a source file."""
+    path = Path(target)
+    try:
+        kind = path.stat().st_mode
+    except OSError:
+        return path  # nothing is there; whatever else is wrong shows when the report is written
+    if stat.S_ISDIR(kind):
+        raise IsADirectoryError(errno.EISDIR, "Is a directory", str(path))
+    if not stat.S_ISREG(kind):
+        return path  # a device or a pipe has nothing to lose
+    with open(path, encoding="utf-8", errors="replace") as file:
+        begins = file.read(4096)
+    if begins and not _REPORT.match(begins):
+        raise ValueError(f"{path} is there and is not a report of this tool, so it is not written over; give the report another name")
+    return path
+
+
 def write(target: str | Path, stage: Stage, html: str) -> Path:
     """Save the result under the given name: the picture alone for .svg (dark when the name ends in "dark"),
-    otherwise the HTML report."""
-    path = Path(target)
+    otherwise the HTML report. A file that is there and is not a report stays as it is."""
+    path = writable(target)
     path.parent.mkdir(parents=True, exist_ok=True)
     theme = "dark" if path.stem.lower().endswith("dark") else "light"
     path.write_text(stage.svg(theme) if path.suffix.lower() == ".svg" else html, encoding="utf-8", newline="\n")

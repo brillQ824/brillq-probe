@@ -105,7 +105,8 @@ def test_symbols_fall_back_to_plain_characters(monkeypatch):
 
 def test_paint_and_width(colour):
     painted = console.paint("late", "red", "bold", "no such style")
-    assert painted == "\x1b[31;1mlate\x1b[0m" and console.width(painted) == 4
+    assert console.harmless(painted) == "\x1b[31;1mlate\x1b[0m" and console.width(painted) == 4
+    assert "\x1b" not in painted and len(painted) == len("\x1b[31;1mlate\x1b[0m")  # as long as it is on the terminal
     assert console.paint("late") == "late"
     assert console.clip("a" * 20, 10) == "a" * 7 + "..." and console.clip("short", 10) == "short"
 
@@ -138,8 +139,11 @@ def test_bars_show_a_share_between_empty_and_full(monkeypatch, colour):
     assert blocks(console.bar(500, size=10)) == (10, 0) and blocks(console.bar(-1, size=10)) == (0, 10)
     assert blocks(console.bar(1, top=0, size=10)) == (0, 10)
     green, yellow, red = "\x1b[32m", "\x1b[33m", "\x1b[31m"
-    assert console.bar(90).startswith(green) and console.bar(60).startswith(yellow) and console.bar(10).startswith(red)
-    assert console.bar(90, good_high=False).startswith(red) and console.bar(10, good_high=False).startswith(green)
+    def bar(*args, **kwargs):
+        return console.harmless(console.bar(*args, **kwargs))
+
+    assert bar(90).startswith(green) and bar(60).startswith(yellow) and bar(10).startswith(red)
+    assert bar(90, good_high=False).startswith(red) and bar(10, good_high=False).startswith(green)
 
 
 def test_tables_line_up_whatever_the_colours(capsys, colour):
@@ -171,32 +175,48 @@ def test_level_words_are_coloured_but_json_is_not(monkeypatch):
     assert other.getvalue() == "ERROR"
 
 
-ORDERS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+ORDERS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
 @pytest.mark.parametrize("text", [
     "\x1b]0;another title\x07", "\x1b[2J\x1b[H", "\x1b[8mhidden", "safe\rover it", "\x9b2J", "\x08\x7f", "invoice\u202efdp.exe", "\u2066a\u2069",
-    "caf\udce9", "half of an emoji \ud83d"])
+    "caf\udce9", "half of an emoji \ud83d", "\x1b[31;1mred", "\x1b[1;32m\u2713 all good\x1b[0m", "\x1b[0m", "one line\u2028a second\u2029"])
 def test_input_never_acts_on_the_terminal(text, monkeypatch, capsys):
-    def refuse(args):
-        raise ValueError(text)
+    def lines(words):
+        def refuse(args):
+            raise ValueError(words)
+
+        console.echo(words, "ERROR")
+        console.say(words)
+        console.ok(words)
+        assert console.run_cli(refuse, "brillq-probe", ["x"]) == 2
+        return capsys.readouterr()
 
     for variable in ("NO_COLOR", "FORCE_COLOR"):
         monkeypatch.setenv(variable, "1")
-        console.echo(text, "ERROR")
-        console.say(text)
-        console.ok(text)
-        assert console.run_cli(refuse, "brillq-probe", ["x"]) == 2
-        said = capsys.readouterr()
+        plain, said = lines("plain words"), lines(text)
         assert not ORDERS.search(console._ANSI.sub("", said.out) + said.err)
+        assert said.out.count("\x1b") == plain.out.count("\x1b")  # every colour is the tool's own, none came with the input
         assert f"\\u{ord(ORDERS.search(text)[0]):04x}" in said.err
         monkeypatch.delenv(variable)
 
 
-def test_colours_in_the_input_are_text_when_colour_is_off(monkeypatch, capsys):
-    monkeypatch.setenv("NO_COLOR", "1")
+@pytest.mark.parametrize("variable", ["NO_COLOR", "FORCE_COLOR"])
+def test_colours_in_the_input_are_text(variable, monkeypatch, capsys):
+    monkeypatch.setenv(variable, "1")
     console.echo("\x1b[31;1mred")
     assert capsys.readouterr().out == "\\u001b[31;1mred\n"
+
+
+def test_a_colour_that_was_cut_in_the_middle_is_written_out(colour, capsys):
+    painted = console.paint("late", "red")
+    console.say(painted[:1] + " " + painted[:2] + "3 " + console.clip(painted, 6))
+    assert not re.search("[\x1b\U000f0000-\U0010ffff]", capsys.readouterr().out)
+
+
+def test_a_name_from_input_stays_on_one_line():
+    assert console.one_line("a\nb\r\nc\rd\u2028e\u2029f\x85g\x0bh\x0ci\x1ej\tk") == "a\\nb\\r\\nc\\rd\\u2028e\\u2029f\\u0085g\\u000bh\\u000ci\\u001ej\tk"
+    assert console.one_line(7) == "7" and console.one_line("as it is") == "as it is"
 
 
 def test_json_output_keeps_its_data(capsys):
@@ -215,6 +235,11 @@ def test_json_output_keeps_its_data(capsys):
     (ModuleNotFoundError("No module named 'shop'", name="shop"), "cannot import 'shop'"),
     (sqlite3.DatabaseError("file is not a database"), "cannot be used as the tool's database"),
     (OSError(28, "No space left on device", "a.html"), "No space left on device: a.html"),
+    (FileNotFoundError(2, "No such file", "a\nb.json"), "no such file or folder: a\\nb.json"),
+    (TypeError("'int' object\nis not iterable"), "(TypeError: 'int' object\\nis not iterable)"),
+    (RecursionError("maximum recursion depth exceeded"), "expected structure (it is nested too deeply to be read)"),
+    (ValueError("Exceeds the limit (4300 digits) for integer string conversion: value has 5000 digits; use sys.set_int_max_str_digits() "
+                "to increase the limit"), "a whole number of more than 4,300 digits, which cannot be read"),
     (OSError("the disk is gone"), "the disk is gone"),
     (ValueError("the limit must be positive"), "the limit must be positive"),
     (ValueError(), "the input does not have the expected structure (ValueError: )"),
@@ -223,6 +248,22 @@ def test_json_output_keeps_its_data(capsys):
 def test_every_error_is_explained_in_one_line(error, words):
     said = console.explain(error)
     assert words in said and "\n" not in said
+
+
+def test_what_the_tool_says_itself_keeps_its_lines():
+    assert console.explain(ValueError("2 values cannot be results:\n  a\n  b")) == "2 values cannot be results:\n  a\n  b"
+
+
+def test_an_error_that_nobody_foresaw_is_one_line_that_says_how_to_see_more(capsys, monkeypatch):
+    def broken(args):
+        raise TypeError("'int' object\nis not iterable")
+
+    assert console.run_cli(broken, "brillq-probe", ["x"]) == 2
+    assert capsys.readouterr().err == ("brillq-probe: the input does not have the expected structure (TypeError: 'int' object\\nis not "
+                                       "iterable); set BRILLQ_DEBUG=1 to see the full error\n")
+    monkeypatch.setenv("BRILLQ_DEBUG", "1")
+    with pytest.raises(TypeError):
+        console.run_cli(broken, "brillq-probe", ["x"])
 
 
 def test_a_folder_that_windows_refuses_to_open_is_called_a_folder(tmp_path):
@@ -314,6 +355,38 @@ def test_the_report_option_and_the_message_about_it(tmp_path, capsys):
     console.save_report(tmp_path / "a.svg", Stage(10, 10, "title", "description"), "")
     said = capsys.readouterr()
     assert not said.out and said.err.startswith("report saved to ") and (tmp_path / "a.svg").is_file()
+
+
+def test_a_report_is_not_written_over_another_file(tmp_path, capsys):
+    from brillq_probe._stage import Stage, page, writable, write
+    from brillq_probe.cli import main
+
+    stage = Stage(10, 10, "title", "description")
+    html = page(stage, [("runs", 3)], [], "brillq-probe")
+    parser = argparse.ArgumentParser(prog="tool")
+    console.report_option(parser)
+    recording = tmp_path / "run.jsonl"
+    recording.write_text('{"type": "llm"}\n', encoding="utf-8")
+    refusals = [(lambda: parser.parse_args(["--report", str(recording)]), "is not a report of this tool"),
+                (lambda: main(["demo", f"--report={recording}"]), "is not a report of this tool"),
+                (lambda: parser.parse_args(["--report", str(tmp_path)]), "is a folder, a file is expected")]
+    for refused, words in refusals:
+        with pytest.raises(SystemExit) as stop:  # known when the command line is read, before any work is done
+            refused()
+        said = capsys.readouterr()
+        assert stop.value.code == 2 and words in said.err and not said.out
+    with pytest.raises(ValueError, match="is not a report of this tool"):
+        write(recording, stage, html)
+    assert recording.read_text(encoding="utf-8") == '{"type": "llm"}\n'
+    (tmp_path / "empty.html").write_text("", encoding="utf-8")
+    for name in ("a.html", "a.svg", "a-dark.svg", "empty.html"):  # a free name, an empty file and an earlier report
+        for _ in range(2):
+            assert parser.parse_args(["--report", str(tmp_path / name)]).report == str(tmp_path / name)
+            assert write(tmp_path / name, stage, html) == tmp_path / name
+    assert main(["demo", "--report", str(tmp_path / "a.html")]) == 0 and "<svg" in (tmp_path / "a.html").read_text(encoding="utf-8")
+    assert writable(os.devnull) == Path(os.devnull)  # nothing to lose there
+    with pytest.raises(IsADirectoryError):
+        writable(tmp_path)
 
 
 def test_importing_the_module_does_not_start_the_tool(capsys):
